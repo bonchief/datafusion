@@ -301,7 +301,9 @@ impl PartialHashAggregateStream {
             batch_size,
         )?;
         if carry {
-            hash_table.produce_hashes(flush_batch)?;
+            // A nested state can disable batch flushing. Keep dictionary casts
+            // in the original plan unless this table actually flushes by batch.
+            hash_table.produce_hashes(flush_batch && table_flush.is_some())?;
         }
         if let Some(flush) = &table_flush
             && flush.reserve_capacity > 0
