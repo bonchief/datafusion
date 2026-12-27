@@ -31,6 +31,27 @@ impl GroupValuesBytesView {
             num_groups: 0,
         }
     }
+
+    fn insert(
+        &mut self,
+        values: &ArrayRef,
+        groups: &mut Vec<usize>,
+        hashes: Option<&[u64]>,
+    ) {
+        groups.clear();
+        let count = &mut self.num_groups;
+        self.map.insert_if_new_with_hashes(
+            values,
+            hashes,
+            |_| {
+                let id = *count;
+                *count += 1;
+                id
+            },
+            |id| groups.push(id),
+        );
+        debug_assert_eq!(groups.len(), values.len());
+    }
 }
 
 impl GroupValues for GroupValuesBytesView {
@@ -39,29 +60,17 @@ impl GroupValues for GroupValuesBytesView {
         cols: &[ArrayRef],
         groups: &mut Vec<usize>,
     ) -> datafusion_common::Result<()> {
-        assert_eq!(cols.len(), 1);
+        self.insert(&cols[0], groups, None);
+        Ok(())
+    }
 
-        // look up / add entries in the table
-        let arr = &cols[0];
-
-        groups.clear();
-        self.map.insert_if_new(
-            arr,
-            // called for each new group
-            |_value| {
-                // assign new group index on each insert
-                let group_idx = self.num_groups;
-                self.num_groups += 1;
-                group_idx
-            },
-            // called for each group
-            |group_idx| {
-                groups.push(group_idx);
-            },
-        );
-
-        // ensure we assigned a group to for each row
-        assert_eq!(groups.len(), arr.len());
+    fn intern_hashed(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        hashes: &[u64],
+    ) -> datafusion_common::Result<()> {
+        self.insert(&cols[0], groups, Some(hashes));
         Ok(())
     }
 

@@ -5,6 +5,7 @@
 //! [`ArrowBytesMap`] and [`ArrowBytesSet`] for storing maps/sets of values from
 //! StringArray / LargeStringArray / BinaryArray / LargeBinaryArray.
 
+use crate::group_hash::table_hashes;
 use arrow::array::{
     Array, ArrayRef, BufferBuilder, GenericBinaryArray, GenericStringArray,
     NullBufferBuilder, OffsetSizeTrait,
@@ -14,7 +15,6 @@ use arrow::array::{
 use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::DataType;
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::{Result, exec_err};
 use std::any::type_name;
@@ -22,6 +22,19 @@ use std::fmt::Debug;
 use std::mem::{size_of, swap};
 use std::ops::Range;
 use std::sync::Arc;
+
+/// The hash state of the byte maps, and of the aggregation's other group
+/// tables, which reuse it.
+///
+/// It is not `RandomState::default()`: that equals `RandomState::with_seed(0)`,
+/// the state `RepartitionExec` routes rows with. After a hash repartition on
+/// the same columns, every key of a partition would share the residue of its
+/// table hash modulo the partition count, and a table of a power-of-two size
+/// would use only one home bucket in that count. With this seed the table
+/// hash is independent of the routing hash.
+pub const AGGREGATION_HASH_SEED: RandomState =
+    // This seed is chosen to be a large 64-bit number
+    RandomState::with_seed(15395726432021054657);
 
 /// Should the output be a String or Binary?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +318,7 @@ where
             initial_buffer_capacity: buffer_capacity,
             buffer: Vec::with_capacity(buffer_capacity),
             offsets: vec![O::default()], // first offset is always 0
-            random_state: RandomState::default(),
+            random_state: AGGREGATION_HASH_SEED,
             hashes_buffer: vec![],
             null: None,
         }
@@ -374,6 +387,22 @@ where
         MP: FnMut(Option<&[u8]>) -> V,
         OP: FnMut(V),
     {
+        self.insert_if_new_with_hashes(values, None, make_payload_fn, observe_payload_fn)
+    }
+
+    /// As insert_if_new, with optional row-aligned routing hashes. When
+    /// provided, always use the same hash mode until the table is drained.
+    /// Full key comparison still resolves collisions.
+    pub fn insert_if_new_with_hashes<MP, OP>(
+        &mut self,
+        values: &ArrayRef,
+        carried: Option<&[u64]>,
+        make_payload_fn: MP,
+        observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(V),
+    {
         // Sanity array type
         match self.output_type {
             OutputType::Binary => {
@@ -383,6 +412,7 @@ where
                 ));
                 self.insert_if_new_inner::<MP, OP, GenericBinaryType<O>>(
                     values,
+                    carried,
                     make_payload_fn,
                     observe_payload_fn,
                 )
@@ -394,6 +424,7 @@ where
                 ));
                 self.insert_if_new_inner::<MP, OP, GenericStringType<O>>(
                     values,
+                    carried,
                     make_payload_fn,
                     observe_payload_fn,
                 )
@@ -413,6 +444,7 @@ where
     fn insert_if_new_inner<MP, OP, B>(
         &mut self,
         values: &ArrayRef,
+        carried: Option<&[u64]>,
         mut make_payload_fn: MP,
         mut observe_payload_fn: OP,
     ) where
@@ -420,14 +452,9 @@ where
         OP: FnMut(V),
         B: ByteArrayType,
     {
-        // step 1: compute hashes
+        // step 1: compute hashes, or take the carried ones
         let batch_hashes = &mut self.hashes_buffer;
-        batch_hashes.clear();
-        batch_hashes.resize(values.len(), 0);
-        create_hashes([values], &self.random_state, batch_hashes)
-            // hash is supported for all types and create_hashes only
-            // returns errors for unsupported types
-            .unwrap();
+        table_hashes(values, carried, &self.random_state, batch_hashes);
 
         // step 2: insert each value into the set, if not already present
         let values = values.as_bytes::<B>();

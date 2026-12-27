@@ -84,6 +84,19 @@ pub trait GroupValues: Send {
     /// assigned.
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()>;
 
+    /// Intern using the exchange's row-aligned routing hashes. The caller
+    /// uses this entry point for every batch until a full drain. Implementations
+    /// without a prehashed probe keep their ordinary hashing and full equality.
+    #[doc(hidden)]
+    fn intern_hashed(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        _hashes: &[u64],
+    ) -> Result<()> {
+        self.intern(cols, groups)
+    }
+
     /// Returns the number of bytes of memory used by this [`GroupValues`].
     ///
     /// May be expensive; check the implementation before calling on hot paths.

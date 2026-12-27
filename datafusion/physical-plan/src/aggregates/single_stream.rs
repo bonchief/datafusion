@@ -153,8 +153,8 @@ impl SingleHashAggregateStream {
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
         let schema = Arc::clone(&agg.schema);
-        let input = agg.input.execute(partition, Arc::clone(context))?;
-        let input_schema = input.schema();
+        let (input, hashes) = agg.group_input(partition, context)?;
+        let input_schema = agg.input.schema();
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
@@ -165,13 +165,17 @@ impl SingleHashAggregateStream {
             AggregateMode::Partial,
         )?);
 
-        let hash_table = AggregateHashTable::<SingleMarker>::new(
+        let mut hash_table = AggregateHashTable::<SingleMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
             Arc::clone(&state_schema),
             batch_size,
         )?;
+
+        if let Some(counter) = hashes {
+            hash_table.read_hashes(counter);
+        }
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
         let spill_context = if can_spill {

@@ -186,6 +186,7 @@ use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, l
 use datafusion_physical_expr::{
     ConstExpr, EquivalenceProperties, physical_exprs_contains,
 };
+use datafusion_physical_expr_common::binary_map::AGGREGATION_HASH_SEED;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, fmt_sql};
 use datafusion_physical_expr_common::sort_expr::{
     LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortRequirement,
@@ -194,6 +195,7 @@ use datafusion_physical_expr_common::sort_expr::{
 use datafusion_expr::utils::AggregateOrderSensitivity;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use itertools::Itertools;
+pub use exchange::group_key_column;
 pub use optimizations::topk_types_supported;
 pub use order::GroupClusteringMode;
 
@@ -207,6 +209,7 @@ mod clustered_partial_stream;
 mod clustered_single_stream;
 #[cfg(test)]
 mod clustered_test_util;
+mod exchange;
 mod final_buckets;
 pub mod group_values;
 mod grouped_hash_stream;
@@ -219,11 +222,6 @@ mod single_stream;
 mod skip_partial;
 mod spill;
 mod topk;
-
-/// Hard-coded seed for aggregations to ensure hash values differ from `RepartitionExec`, avoiding collisions.
-const AGGREGATION_HASH_SEED: datafusion_common::hash_utils::RandomState =
-    // This seed is chosen to be a large 64-bit number
-    datafusion_common::hash_utils::RandomState::with_seed(15395726432021054657);
 
 /// Whether an aggregate stage consumes raw input data or intermediate
 /// accumulator state from a previous aggregation stage.
@@ -896,6 +894,8 @@ pub struct AggregateExec {
     /// it remains `Some(..)` to enable dynamic filtering during aggregate execution;
     /// otherwise, it is cleared to `None`.
     dynamic_filter: Option<Arc<AggrDynFilter>>,
+    /// Local execution hint, never a property of the serialized plan.
+    reuse_group_hash: bool,
 }
 
 impl AggregateExec {
@@ -1082,6 +1082,7 @@ impl AggregateExec {
             group_clustering_mode,
             cache: Arc::new(cache),
             dynamic_filter: None,
+            reuse_group_hash: false,
         };
 
         exec.init_dynamic_filter();
@@ -2022,6 +2023,9 @@ impl DisplayAs for AggregateExec {
                     write!(f, ", lim=[{}]", config.limit)?;
                 }
 
+                if self.reuse_group_hash {
+                    write!(f, ", reuse_group_hash=true")?;
+                }
                 if self.group_clustering_mode != GroupClusteringMode::None {
                     write!(
                         f,
@@ -2462,6 +2466,7 @@ impl ExecutionPlan for AggregateExec {
             // Derived at construction by `Self::compute_properties`.
             cache: _,
             dynamic_filter,
+            reuse_group_hash: _,
         } = self;
 
         let group_by = self.group_by();

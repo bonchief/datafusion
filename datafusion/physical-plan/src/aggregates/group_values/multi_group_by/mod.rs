@@ -547,6 +547,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     fn vectorized_intern(
         &mut self,
         cols: &[ArrayRef],
+        carried: Option<&[u64]>,
         groups: &mut Vec<usize>,
     ) -> Result<()> {
         let n_rows = cols[0].len();
@@ -557,15 +558,21 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
 
         let mut batch_hashes = mem::take(&mut self.hashes_buffer);
         batch_hashes.clear();
-        batch_hashes.resize(n_rows, 0);
-        #[cfg(not(feature = "force_hash_collisions"))]
-        if self.has_dictionary {
-            self.create_dictionary_hashes(cols, &mut batch_hashes)?;
+        if let Some(hashes) = carried {
+            use datafusion_physical_expr_common::group_hash::GroupHash;
+            datafusion_common::assert_eq_or_internal_err!(hashes.len(), n_rows);
+            batch_hashes.extend(hashes.iter().map(|&h| GroupHash::new(h).table()));
         } else {
+            batch_hashes.resize(n_rows, 0);
+            #[cfg(not(feature = "force_hash_collisions"))]
+            if self.has_dictionary {
+                self.create_dictionary_hashes(cols, &mut batch_hashes)?;
+            } else {
+                create_hashes(cols, &self.random_state, &mut batch_hashes)?;
+            }
+            #[cfg(feature = "force_hash_collisions")]
             create_hashes(cols, &self.random_state, &mut batch_hashes)?;
         }
-        #[cfg(feature = "force_hash_collisions")]
-        create_hashes(cols, &self.random_state, &mut batch_hashes)?;
 
         // General steps for one round `vectorized equal_to & append`:
         //   1. Collect vectorized context by checking hash values of `cols` in `map`,
@@ -1165,10 +1172,22 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
             return Ok(());
         }
         if !STREAMING {
-            self.vectorized_intern(cols, groups)
+            self.vectorized_intern(cols, None, groups)
         } else {
             self.scalarized_intern(cols, groups)
         }
+    }
+
+    fn intern_hashed(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        hashes: &[u64],
+    ) -> Result<()> {
+        if STREAMING || self.has_dictionary {
+            return self.intern(cols, groups);
+        }
+        self.vectorized_intern(cols, Some(hashes), groups)
     }
 
     fn emit_with_capacity(&mut self, capacity: usize) -> Result<Vec<ArrayRef>> {

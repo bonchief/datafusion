@@ -4,7 +4,8 @@
 
 //! [`ArrowBytesViewMap`] and [`ArrowBytesViewSet`] for storing maps/sets of values from
 //! `StringViewArray`/`BinaryViewArray`.
-use crate::binary_map::{OutputType, single_null_buffer};
+use crate::binary_map::{AGGREGATION_HASH_SEED, OutputType, single_null_buffer};
+use crate::group_hash::table_hashes;
 use crate::prefetch::{DISTANCE, l2_cache_bytes, prefetch};
 use arrow::array::cast::AsArray;
 use arrow::array::{
@@ -14,7 +15,6 @@ use arrow::array::{
 use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::{BinaryViewType, ByteViewType, DataType, StringViewType};
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::{Result, exec_err};
 use hashbrown::hash_table::HashTable;
@@ -232,7 +232,7 @@ where
                 BYTE_VIEW_STARTING_BLOCK_SIZE
             },
             reserved: 0,
-            random_state: RandomState::default(),
+            random_state: AGGREGATION_HASH_SEED,
             hashes_buffer: vec![],
             null: None,
         }
@@ -344,13 +344,39 @@ where
         self.insert(values, None, make_payload_fn, observe_payload_fn)
     }
 
-    /// [`Self::insert_if_new`]. `staged` forces the table the batch is probed
-    /// with: `Some(true)` moves it to the prefetched table and probes in
-    /// stages, `Some(false)` probes one row at a time in whichever table it
-    /// is in, and `None` decides as the type docs say.
+    /// As insert_if_new, with optional row-aligned routing hashes. When
+    /// provided, always use the same hash mode until the table is drained.
+    /// Full key comparison still resolves collisions.
+    pub fn insert_if_new_with_hashes<MP, OP>(
+        &mut self,
+        values: &ArrayRef,
+        carried: Option<&[u64]>,
+        make_payload_fn: MP,
+        observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(V),
+    {
+        self.insert_with(values, carried, None, make_payload_fn, observe_payload_fn)
+    }
+
     fn insert<MP, OP>(
         &mut self,
         values: &ArrayRef,
+        staged: Option<bool>,
+        make_payload_fn: MP,
+        observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(V),
+    {
+        self.insert_with(values, None, staged, make_payload_fn, observe_payload_fn)
+    }
+
+    fn insert_with<MP, OP>(
+        &mut self,
+        values: &ArrayRef,
+        carried: Option<&[u64]>,
         staged: Option<bool>,
         make_payload_fn: MP,
         observe_payload_fn: OP,
@@ -364,6 +390,7 @@ where
                 assert!(matches!(values.data_type(), DataType::BinaryView));
                 self.insert_if_new_inner::<MP, OP, BinaryViewType>(
                     values,
+                    carried,
                     staged,
                     make_payload_fn,
                     observe_payload_fn,
@@ -373,6 +400,7 @@ where
                 assert!(matches!(values.data_type(), DataType::Utf8View));
                 self.insert_if_new_inner::<MP, OP, StringViewType>(
                     values,
+                    carried,
                     staged,
                     make_payload_fn,
                     observe_payload_fn,
@@ -393,6 +421,7 @@ where
     fn insert_if_new_inner<MP, OP, B>(
         &mut self,
         values: &ArrayRef,
+        carried: Option<&[u64]>,
         staged: Option<bool>,
         mut make_payload_fn: MP,
         mut observe_payload_fn: OP,
@@ -408,20 +437,15 @@ where
         if moves {
             return self.insert_prefetched::<MP, OP, B>(
                 values,
+                carried,
                 staged,
                 make_payload_fn,
                 observe_payload_fn,
             );
         }
 
-        // step 1: compute hashes
-        let batch_hashes = &mut self.hashes_buffer;
-        batch_hashes.clear();
-        batch_hashes.resize(values.len(), 0);
-        create_hashes([values], &self.random_state, batch_hashes)
-            // hash is supported for all types and create_hashes only
-            // returns errors for unsupported types
-            .unwrap();
+        // step 1: compute hashes, or take the carried ones
+        table_hashes(values, carried, &self.random_state, &mut self.hashes_buffer);
 
         // step 2: insert each value into the set, if not already present
         let values = values.as_byte_view::<B>();
@@ -542,6 +566,7 @@ where
     fn insert_prefetched<MP, OP, B>(
         &mut self,
         values: &ArrayRef,
+        carried: Option<&[u64]>,
         staged: Option<bool>,
         mut make_payload_fn: MP,
         mut observe_payload_fn: OP,
@@ -556,12 +581,7 @@ where
         };
 
         let mut hashes = mem::take(&mut self.hashes_buffer);
-        hashes.clear();
-        hashes.resize(values.len(), 0);
-        create_hashes([values], &self.random_state, &mut hashes)
-            // hash is supported for all types and create_hashes only
-            // returns errors for unsupported types
-            .unwrap();
+        table_hashes(values, carried, &self.random_state, &mut hashes);
         let values = values.as_byte_view::<B>();
         assert_eq!(values.len(), hashes.len());
         let views = values.views();

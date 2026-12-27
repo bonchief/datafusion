@@ -7,15 +7,16 @@ use std::sync::Arc;
 
 use crate::aggregates::group_values::{AccumulatorPhase, new_group_values};
 use crate::aggregates::order::GroupClustering;
-use crate::aggregates::{AggregateExec, evaluate_group_by};
+use crate::aggregates::{AggregateExec, PhysicalGroupBy, evaluate_group_by, group_key_column};
 use crate::metrics;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_eq_or_internal_err};
+use datafusion_physical_expr::expressions::CastExpr;
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
-    HashAggregateAccumulator, PartialMarker, PartialSkipMarker,
+    HashAggregateAccumulator, PartialMarker, PartialSkipMarker, RowHashes, route_hashes,
 };
 use crate::metrics::BaselineMetrics;
 
@@ -41,6 +42,49 @@ impl AggregateHashTable<PartialMarker> {
             batch_size,
             agg.filter_expr().to_vec(),
         )
+    }
+
+    /// Store the routing hash of each new group until its next full flush.
+    pub(in crate::aggregates) fn produce_hashes(&mut self, flush_batch: bool) -> Result<()> {
+        if !flush_batch {
+            self.hashes = RowHashes::Produce(Vec::new());
+            return Ok(());
+        }
+        let state = self.state.building_mut();
+        let mut casts = Vec::new();
+        let mut exprs = state.group_by.expr().to_vec();
+        for (index, (expr, _)) in exprs.iter_mut().enumerate() {
+            let Some(cast) = expr.downcast_ref::<CastExpr>() else {
+                continue;
+            };
+            let Some(column) = group_key_column(expr.as_ref(), &self.input_schema) else {
+                continue;
+            };
+            let field = self.input_schema.field(column.index());
+            let DataType::Dictionary(key, _) = field.data_type() else {
+                continue;
+            };
+            // Narrow keys can overflow when independent dictionaries merge.
+            if key.primitive_width().unwrap_or_default() < 4 {
+                continue;
+            }
+            casts.push((index, cast.cast_type().clone()));
+            *expr = Arc::clone(cast.expr());
+        }
+        self.hashes = if casts.is_empty() {
+            RowHashes::Produce(Vec::new())
+        } else {
+            let keys = exprs.len();
+            let groups = PhysicalGroupBy::new_single(exprs);
+            let schema = groups.group_schema(&self.input_schema)?;
+            state.group_values = new_group_values(schema, &GroupClustering::None)?;
+            state.group_by = Arc::new(groups);
+            RowHashes::Deferred {
+                casts: casts.into(),
+                keys,
+            }
+        };
+        Ok(())
     }
 
     /// Emits the next batch of aggregated group keys and aggregate states.
@@ -94,6 +138,14 @@ impl AggregateHashTable<PartialMarker> {
             }),
             recycle_buffer: false,
             recycled_buffer: None,
+            hashes: match &self.hashes {
+                RowHashes::Produce(_) => RowHashes::Produce(Vec::new()),
+                RowHashes::Deferred { casts, keys } => RowHashes::Deferred {
+                    casts: Arc::clone(casts),
+                    keys: *keys,
+                },
+                _ => RowHashes::Ordinary,
+            },
             _mode: PhantomData,
         })
     }
@@ -138,6 +190,9 @@ impl AggregateHashTable<PartialSkipMarker> {
             "group_values expected to have single element"
         );
         let mut output = grouping_set_args.into_iter().next().unwrap_or_default();
+        if let RowHashes::Produce(hashes) = &mut self.hashes {
+            *hashes = route_hashes(&output, batch.num_rows())?;
+        }
 
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         for (idx, acc) in state.accumulators.iter_mut().enumerate() {
@@ -153,6 +208,7 @@ impl AggregateHashTable<PartialSkipMarker> {
             )?);
         }
 
+        self.hashes.append(&mut output)?;
         Ok(RecordBatch::try_new(
             Arc::clone(&self.output_schema),
             output,

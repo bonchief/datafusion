@@ -137,11 +137,67 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
     pub(super) recycle_buffer: bool,
     pub(super) recycled_buffer: Option<AggregateHashTableBuffer>,
 
+    /// One mode for the table's entire lifetime. Spills always use ordinary state.
+    pub(super) hashes: RowHashes,
+
     pub(super) _mode: PhantomData<AggrMode>,
+}
+
+/// The extra column exists only inside a cooperating local exchange. It cannot
+/// be requested by input metadata. Only the producer retains one hash per group.
+pub(super) enum RowHashes {
+    Ordinary,
+    Produce(Vec<u64>),
+    /// Dictionary tables cache hashes by dictionary. Compute routing hashes
+    /// only after restoring the surviving keys to the planned representation.
+    Deferred {
+        casts: Arc<[(usize, DataType)]>,
+        keys: usize,
+    },
+    Consume(metrics::Count),
+}
+
+impl RowHashes {
+    pub(super) fn append(&mut self, columns: &mut Vec<ArrayRef>) -> Result<()> {
+        let hashes = match self {
+            Self::Produce(hashes) => std::mem::take(hashes),
+            Self::Deferred { casts, keys } => {
+                for (index, target) in casts.iter() {
+                    columns[*index] = arrow::compute::cast(&columns[*index], target)?;
+                }
+                route_hashes(&columns[..*keys], columns[0].len())?
+            }
+            Self::Consume(_) | Self::Ordinary => return Ok(()),
+        };
+        columns.push(Arc::new(arrow::array::UInt64Array::from(hashes)));
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Produce(hashes) => hashes.allocated_size(),
+            Self::Deferred { casts, .. } => std::mem::size_of_val(casts.as_ref()),
+            _ => 0,
+        }
+    }
+}
+
+pub(super) fn route_hashes(keys: &[ArrayRef], rows: usize) -> Result<Vec<u64>> {
+    let mut hashes = vec![0; rows];
+    datafusion_common::hash_utils::create_hashes(
+        keys,
+        crate::repartition::REPARTITION_RANDOM_STATE.random_state(),
+        &mut hashes,
+    )?;
+    Ok(hashes)
 }
 
 /// Methods shared by all aggregate hash table modes.
 impl<AggrMode> AggregateHashTable<AggrMode> {
+    pub(in crate::aggregates) fn read_hashes(&mut self, counter: metrics::Count) {
+        self.hashes = RowHashes::Consume(counter);
+    }
+
     pub(super) fn new_with_filters(
         agg: &AggregateExec,
         partition: usize,
@@ -228,6 +284,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             }),
             recycle_buffer: false,
             recycled_buffer: None,
+            hashes: RowHashes::Ordinary,
             _mode: PhantomData,
         })
     }
@@ -286,19 +343,25 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let collapse = collapse.filter(|_| evaluated_batch.grouping_set_args.len() == 1);
 
         for group_values in &evaluated_batch.grouping_set_args {
-            group_by_metrics.time_group_key_preparation(|| match collapse {
-                Some(collapsed) => {
-                    let rows = intern_runs(
-                        state.group_values.as_mut(),
-                        group_values,
-                        &mut state.batch_group_indices,
-                    )?;
-                    collapsed.add(rows);
-                    Ok(())
+            group_by_metrics.time_group_key_preparation(|| {
+                let table = state.group_values.as_mut();
+                let ids = &mut state.batch_group_indices;
+                match (&mut self.hashes, collapse) {
+                    (RowHashes::Consume(counter), _) => {
+                        let hashes = crate::repartition::routing_hashes(batch)?;
+                        table.intern_hashed(group_values, ids, hashes)?;
+                        counter.add(hashes.len());
+                    }
+                    (mode, Some(collapsed)) => {
+                        let kept = match mode {
+                            RowHashes::Produce(kept) => Some(kept),
+                            _ => None,
+                        };
+                        collapsed.add(intern_runs(table, group_values, ids, kept)?);
+                    }
+                    _ => table.intern(group_values, ids)?,
                 }
-                None => state
-                    .group_values
-                    .intern(group_values, &mut state.batch_group_indices),
+                Ok::<_, datafusion_common::DataFusionError>(())
             })?;
 
             // Register groups from the full input. Each filtered aggregate compacts
@@ -368,6 +431,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                                 || materialize_accumulator_fn(acc, emit_to),
                             )?);
                         }
+                        self.hashes.append(&mut columns)?;
                         Ok::<_, datafusion_common::DataFusionError>(columns)
                     })?;
 
@@ -418,6 +482,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         };
         let recycled = self.recycled_buffer.as_ref().map_or(0, buffer_size);
         recycled
+            + self.hashes.size()
             + match &self.state {
                 AggregateHashTableState::Building(state)
                 | AggregateHashTableState::Outputting(state) => buffer_size(state),
@@ -499,6 +564,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                     || acc.state(EmitTo::All),
                 )?);
             }
+            self.hashes.append(&mut output)?;
             Ok::<_, datafusion_common::DataFusionError>(output)
         })?;
 
@@ -815,16 +881,34 @@ fn intern_runs(
     group_values: &mut dyn GroupValues,
     cols: &[ArrayRef],
     groups: &mut Vec<usize>,
+    kept: Option<&mut Vec<u64>>,
 ) -> Result<usize> {
+    let intern = |keys: &[ArrayRef], ids: &mut Vec<usize>| -> Result<()> {
+        let Some(kept) = kept else {
+            return group_values.intern(keys, ids);
+        };
+        let hashes = route_hashes(keys, keys[0].len())?;
+        let first = group_values.len();
+        group_values.intern_hashed(keys, ids, &hashes)?;
+        kept.resize(group_values.len(), 0);
+        // IDs are dense but vectorized insertion need not be in row order.
+        for (&id, hash) in ids.iter().zip(hashes) {
+            if id >= first {
+                kept[id] = hash;
+            }
+        }
+        Ok(())
+    };
+
     let Some(starts) = run_starts(cols)? else {
-        group_values.intern(cols, groups)?;
+        intern(cols, groups)?;
         return Ok(0);
     };
     let rows = starts.len();
     let heads = starts.count_set_bits();
     let repeats = rows - heads;
     if repeats * RUN_REPEAT_SHARE < rows {
-        group_values.intern(cols, groups)?;
+        intern(cols, groups)?;
         return Ok(0);
     }
 
@@ -833,7 +917,7 @@ fn intern_runs(
         .iter()
         .map(|col| filter(col, &starts))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    group_values.intern(&keys, groups)?;
+    intern(&keys, groups)?;
 
     // Spread the run starts' groups over their runs in place, from the back:
     // the start of row `row`'s run sits at `run <= row`, which is not yet
@@ -1471,7 +1555,7 @@ mod tests {
         let collapsed = batches
             .iter()
             .map(|cols| {
-                let collapsed = intern_runs(runs.as_mut(), cols, &mut by_runs).unwrap();
+                let collapsed = intern_runs(runs.as_mut(), cols, &mut by_runs, None).unwrap();
                 plain.intern(cols, &mut as_is).unwrap();
                 assert_eq!(by_runs, as_is);
                 collapsed

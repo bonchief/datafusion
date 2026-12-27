@@ -34,11 +34,12 @@ use crate::{
 };
 
 use arrow::array::{
-    AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
+    Array, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
 };
 use arrow::compute::take_arrays;
 use arrow::datatypes::{
-    BinaryViewType, ByteViewType, DataType, Schema, SchemaRef, StringViewType, UInt32Type,
+    BinaryViewType, ByteViewType, DataType, Field, Schema, SchemaRef, StringViewType,
+    UInt32Type, UInt64Type,
 };
 use arrow_schema::SortOptions;
 use datafusion_common::ScalarValue;
@@ -464,7 +465,40 @@ struct PartitionChannels {
     spill_readers: Vec<SendableRecordBatchStream>,
 }
 
+/// Only a cooperating local aggregate may request a private routing column.
+/// The public plan schema and ordinary exchange protocol stay unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupRoute {
+    Ordinary,
+    /// The partial table provides one hash per emitted group.
+    Partial,
+    /// Retain the exchange's own hashes for single-stage aggregation.
+    Raw,
+}
+
+impl GroupRoute {
+    fn schema(self, schema: SchemaRef) -> SchemaRef {
+        if self == Self::Ordinary {
+            return schema;
+        }
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("__routing_hash", DataType::UInt64, false)));
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    }
+}
+
+pub(crate) fn routing_hashes(batch: &RecordBatch) -> Result<&[u64]> {
+    let hashes = batch
+        .columns()
+        .last()
+        .and_then(|array| array.as_primitive_opt::<UInt64Type>())
+        .filter(|array| array.null_count() == 0)
+        .ok_or_else(|| internal_datafusion_err!("Missing local group routing hashes"))?;
+    Ok(hashes.values())
+}
+
 struct ConsumingInputStreamsState {
+    route: GroupRoute,
     /// Channels for sending batches from input partitions to output partitions.
     /// Key is the partition number.
     channels: HashMap<usize, PartitionChannels>,
@@ -492,7 +526,10 @@ enum RepartitionExecState {
     /// Input streams are initialized, but they are still not being consumed. The node
     /// transitions to this state when the arrow's RecordBatch stream is created in
     /// RepartitionExec::execute(), but before any message is polled.
-    InputStreamsInitialized(Vec<(SendableRecordBatchStream, RepartitionMetrics)>),
+    InputStreamsInitialized(
+        GroupRoute,
+        Vec<(SendableRecordBatchStream, RepartitionMetrics)>,
+    ),
     /// The input streams are being consumed. The node transitions to this state when
     /// the first message in the arrow's RecordBatch stream is consumed.
     ConsumingInputStreams(ConsumingInputStreamsState),
@@ -502,7 +539,7 @@ impl Debug for RepartitionExecState {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             RepartitionExecState::NotInitialized => write!(f, "NotInitialized"),
-            RepartitionExecState::InputStreamsInitialized(v) => {
+            RepartitionExecState::InputStreamsInitialized(_, v) => {
                 write!(f, "InputStreamsInitialized({:?})", v.len())
             }
             RepartitionExecState::ConsumingInputStreams(v) => {
@@ -519,8 +556,17 @@ impl RepartitionExecState {
         metrics: &ExecutionPlanMetricsSet,
         output_partitions: usize,
         ctx: &Arc<TaskContext>,
+        route: GroupRoute,
     ) -> Result<()> {
-        if !matches!(self, RepartitionExecState::NotInitialized) {
+        let active = match self {
+            Self::NotInitialized => None,
+            Self::InputStreamsInitialized(current, _) => Some(*current),
+            Self::ConsumingInputStreams(state) => Some(state.route),
+        };
+        if let Some(active) = active {
+            if active != route {
+                return internal_err!("Inconsistent routing across exchange partitions");
+            }
             return Ok(());
         }
 
@@ -531,12 +577,19 @@ impl RepartitionExecState {
             let metrics = RepartitionMetrics::new(i, output_partitions, metrics);
 
             let timer = metrics.fetch_time.timer();
-            let stream = input.execute(i, Arc::clone(ctx))?;
+            let stream = if route == GroupRoute::Partial {
+                let partial = input
+                    .downcast_ref::<crate::aggregates::AggregateExec>()
+                    .ok_or_else(|| internal_datafusion_err!("Missing partial aggregate"))?;
+                partial.partial_with_hash(i, ctx, route.schema(input.schema()))?
+            } else {
+                input.execute(i, Arc::clone(ctx))?
+            };
             timer.done();
 
             streams_and_metrics.push((stream, metrics));
         }
-        *self = RepartitionExecState::InputStreamsInitialized(streams_and_metrics);
+        *self = Self::InputStreamsInitialized(route, streams_and_metrics);
         Ok(())
     }
 
@@ -546,31 +599,24 @@ impl RepartitionExecState {
         input: &Arc<dyn ExecutionPlan>,
         metrics: &ExecutionPlanMetricsSet,
         partitioning: &Partitioning,
+        route: GroupRoute,
         preserve_order: bool,
         name: &str,
         context: &Arc<TaskContext>,
         spill_manager: SpillManager,
         coalescer_batch_size: usize,
     ) -> Result<&mut ConsumingInputStreamsState> {
+        self.ensure_input_streams_initialized(
+            input,
+            metrics,
+            partitioning.partition_count(),
+            context,
+            route,
+        )?;
         let streams_and_metrics = match self {
-            RepartitionExecState::NotInitialized => {
-                self.ensure_input_streams_initialized(
-                    input,
-                    metrics,
-                    partitioning.partition_count(),
-                    context,
-                )?;
-                let RepartitionExecState::InputStreamsInitialized(value) = self else {
-                    // This cannot happen, as ensure_input_streams_initialized() was just called,
-                    // but the compiler does not know.
-                    return internal_err!(
-                        "Programming error: RepartitionExecState must be in the InputStreamsInitialized state after calling RepartitionExecState::ensure_input_streams_initialized"
-                    );
-                };
-                value
-            }
-            RepartitionExecState::ConsumingInputStreams(value) => return Ok(value),
-            RepartitionExecState::InputStreamsInitialized(value) => value,
+            Self::NotInitialized => return internal_err!("Missing repartition streams"),
+            Self::ConsumingInputStreams(value) => return Ok(value),
+            Self::InputStreamsInitialized(_, value) => value,
         };
 
         let num_input_partitions = streams_and_metrics.len();
@@ -653,7 +699,7 @@ impl RepartitionExecState {
             // batch could otherwise be withheld indefinitely.
             let shared_coalescer = coalesce_batches.then(|| {
                 let mut coalescer = SharedCoalescer::new(
-                    input.schema(),
+                    route.schema(input.schema()),
                     coalescer_batch_size,
                     num_input_partitions,
                 );
@@ -724,7 +770,7 @@ impl RepartitionExecState {
             let input_task = SpawnedTask::spawn(RepartitionExec::pull_from_input(
                 stream,
                 txs,
-                partitioning.clone(),
+                (partitioning.clone(), route),
                 range_router.clone(),
                 metrics,
                 // preserve_order depends on partition index to start from 0
@@ -739,6 +785,7 @@ impl RepartitionExecState {
             spawned_tasks.push(wait_for_task);
         }
         *self = Self::ConsumingInputStreams(ConsumingInputStreamsState {
+            route,
             channels,
             abort_helper: Arc::new(spawned_tasks),
         });
@@ -1356,6 +1403,14 @@ impl BatchPartitioner {
         &mut self,
         batch: RecordBatch,
     ) -> Result<impl Iterator<Item = Result<(usize, RecordBatch)>> + Send + '_> {
+        self.partition_with_route(batch, GroupRoute::Ordinary)
+    }
+
+    fn partition_with_route(
+        &mut self,
+        batch: RecordBatch,
+        route: GroupRoute,
+    ) -> Result<impl Iterator<Item = Result<(usize, RecordBatch)>> + Send + '_> {
         let it: Box<dyn Iterator<Item = Result<(usize, RecordBatch)>> + Send> =
             match &mut self.state {
                 BatchPartitionerState::RoundRobin {
@@ -1375,23 +1430,34 @@ impl BatchPartitioner {
                     // Tracking time required for distributing indexes across output partitions
                     let timer = self.timer.timer();
 
-                    let arrays =
-                        evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
-
-                    hash_buffer.clear();
-                    hash_buffer.resize(batch.num_rows(), 0);
-
-                    create_hashes(
-                        &arrays,
-                        REPARTITION_RANDOM_STATE.random_state(),
-                        hash_buffer,
-                    )?;
-
                     for v in indices.iter_mut() {
                         v.clear();
                     }
 
-                    partition_reducer.partition_indices(hash_buffer, indices);
+                    let batch = if route == GroupRoute::Partial {
+                        let hashes = routing_hashes(&batch)?;
+                        partition_reducer.partition_indices(hashes, indices);
+                        batch
+                    } else {
+                        let arrays =
+                            evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
+                        hash_buffer.clear();
+                        hash_buffer.resize(batch.num_rows(), 0);
+                        create_hashes(
+                            &arrays,
+                            REPARTITION_RANDOM_STATE.random_state(),
+                            hash_buffer,
+                        )?;
+                        partition_reducer.partition_indices(hash_buffer, indices);
+                        if route == GroupRoute::Raw {
+                            let mut columns = batch.columns().to_vec();
+                            let hashes = UInt64Array::from(std::mem::take(hash_buffer));
+                            columns.push(Arc::new(hashes));
+                            RecordBatch::try_new(route.schema(batch.schema()), columns)?
+                        } else {
+                            batch
+                        }
+                    };
 
                     // Finished building index-arrays for output partitions
                     timer.done();
@@ -1721,6 +1787,167 @@ impl RepartitionMetrics {
 }
 
 impl RepartitionExec {
+    pub(crate) fn execute_for_groups(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+        route: GroupRoute,
+    ) -> Result<SendableRecordBatchStream> {
+        trace!(
+            "Start {}::execute for partition: {}",
+            self.name(),
+            partition
+        );
+
+        let spill_metrics = SpillMetrics::new(&self.metrics, partition);
+
+        let input = Arc::clone(&self.input);
+        let partitioning = self.partitioning().clone();
+        let metrics = self.metrics.clone();
+        let preserve_order = self.sort_exprs().is_some();
+        let name = self.name().to_owned();
+        let schema = route.schema(self.schema());
+        let schema_captured = Arc::clone(&schema);
+        let coalescer_batch_size = self
+            .batch_size
+            .unwrap_or_else(|| context.session_config().batch_size());
+
+        let spill_manager = SpillManager::new(
+            Arc::clone(&context.runtime_env()),
+            spill_metrics,
+            Arc::clone(&schema),
+        )
+        .with_compression_type(context.session_config().spill_compression());
+
+        // Get existing ordering to use for merging
+        let sort_exprs = self.sort_exprs().cloned();
+
+        let state = Arc::clone(&self.state);
+        if let Some(mut state) = state.try_lock() {
+            state.ensure_input_streams_initialized(
+                &input,
+                &metrics,
+                partitioning.partition_count(),
+                &context,
+                route,
+            )?;
+        }
+
+        let num_input_partitions = input.output_partitioning().partition_count();
+
+        let stream = futures::stream::once(async move {
+            // lock scope
+            let (rx, reservation, spill_readers, abort_helper, coalescer) = {
+                // lock mutexes
+                let mut state = state.lock();
+                let state = state.consume_input_streams(
+                    &input,
+                    &metrics,
+                    &partitioning,
+                    route,
+                    preserve_order,
+                    &name,
+                    &context,
+                    spill_manager.clone(),
+                    coalescer_batch_size,
+                )?;
+
+                // now return stream for the specified *output* partition which will
+                // read from the channel
+                let PartitionChannels {
+                    rx,
+                    reservation,
+                    spill_readers,
+                    shared_coalescer,
+                    ..
+                } = state
+                    .channels
+                    .remove(&partition)
+                    .expect("partition not used yet");
+
+                (
+                    rx,
+                    reservation,
+                    spill_readers,
+                    Arc::clone(&state.abort_helper),
+                    shared_coalescer,
+                )
+            };
+
+            trace!(
+                "Before returning stream in {name}::execute for partition: {partition}"
+            );
+
+            if preserve_order {
+                // Store streams from all the input partitions:
+                // Each input partition gets its own spill reader to maintain proper FIFO ordering
+                //
+                // Pass None for metrics here — these intermediate streams feed into
+                // StreamingMerge which is the actual output. Only the merge's
+                // BaselineMetrics should contribute to the operator's reported
+                // output_rows. Without this, every row would be counted twice
+                // (once by PerPartitionStream, once by StreamingMerge).
+                let input_streams = rx
+                    .into_iter()
+                    .zip(spill_readers)
+                    .map(|(receiver, spill_stream)| {
+                        // In preserve_order mode, each receiver corresponds to exactly one input partition
+                        Box::pin(PerPartitionStream::new(
+                            Arc::clone(&schema_captured),
+                            receiver,
+                            Arc::clone(&abort_helper),
+                            Arc::clone(&reservation),
+                            spill_stream,
+                            1, // Each receiver handles one input partition
+                            None,
+                        )) as SendableRecordBatchStream
+                    })
+                    .collect::<Vec<_>>();
+                // Note that receiver size (`rx.len()`) and `num_input_partitions` are same.
+
+                // Merge streams (while preserving ordering) coming from
+                // input partitions to this partition:
+                let fetch = None;
+                let merge_reservation =
+                    MemoryConsumer::new(format!("{name}[Merge {partition}]"))
+                        .register(context.memory_pool());
+                StreamingMergeBuilder::new()
+                    .with_streams(input_streams)
+                    .with_schema(schema_captured)
+                    .with_expressions(&sort_exprs.unwrap())
+                    .with_metrics(BaselineMetrics::new(&metrics, partition))
+                    .with_batch_size(context.session_config().batch_size())
+                    .with_fetch(fetch)
+                    .with_reservation(merge_reservation)
+                    .with_spill_manager(spill_manager)
+                    .build()
+            } else {
+                // Non-preserve-order case: single input stream, so use the first spill reader
+                let spill_stream = spill_readers
+                    .into_iter()
+                    .next()
+                    .expect("at least one spill reader should exist");
+
+                let mut stream = PerPartitionStream::new(
+                    schema_captured,
+                    rx.into_iter()
+                        .next()
+                        .expect("at least one receiver should exist"),
+                    abort_helper,
+                    reservation,
+                    spill_stream,
+                    num_input_partitions,
+                    Some(BaselineMetrics::new(&metrics, partition)),
+                );
+                stream.coalescer = coalescer;
+                Ok(Box::pin(stream) as SendableRecordBatchStream)
+            }
+        })
+        .try_flatten();
+        let stream = RecordBatchStreamAdapter::new(schema, stream);
+        Ok(Box::pin(stream))
+    }
+
     /// Input execution plan
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
@@ -1876,157 +2103,7 @@ impl ExecutionPlan for RepartitionExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        trace!(
-            "Start {}::execute for partition: {}",
-            self.name(),
-            partition
-        );
-
-        let spill_metrics = SpillMetrics::new(&self.metrics, partition);
-
-        let input = Arc::clone(&self.input);
-        let partitioning = self.partitioning().clone();
-        let metrics = self.metrics.clone();
-        let preserve_order = self.sort_exprs().is_some();
-        let name = self.name().to_owned();
-        let schema = self.schema();
-        let schema_captured = Arc::clone(&schema);
-        let coalescer_batch_size = self
-            .batch_size
-            .unwrap_or_else(|| context.session_config().batch_size());
-
-        let spill_manager = SpillManager::new(
-            Arc::clone(&context.runtime_env()),
-            spill_metrics,
-            input.schema(),
-        )
-        .with_compression_type(context.session_config().spill_compression());
-
-        // Get existing ordering to use for merging
-        let sort_exprs = self.sort_exprs().cloned();
-
-        let state = Arc::clone(&self.state);
-        if let Some(mut state) = state.try_lock() {
-            state.ensure_input_streams_initialized(
-                &input,
-                &metrics,
-                partitioning.partition_count(),
-                &context,
-            )?;
-        }
-
-        let num_input_partitions = input.output_partitioning().partition_count();
-
-        let stream = futures::stream::once(async move {
-            // lock scope
-            let (rx, reservation, spill_readers, abort_helper, coalescer) = {
-                // lock mutexes
-                let mut state = state.lock();
-                let state = state.consume_input_streams(
-                    &input,
-                    &metrics,
-                    &partitioning,
-                    preserve_order,
-                    &name,
-                    &context,
-                    spill_manager.clone(),
-                    coalescer_batch_size,
-                )?;
-
-                // now return stream for the specified *output* partition which will
-                // read from the channel
-                let PartitionChannels {
-                    rx,
-                    reservation,
-                    spill_readers,
-                    shared_coalescer,
-                    ..
-                } = state
-                    .channels
-                    .remove(&partition)
-                    .expect("partition not used yet");
-
-                (
-                    rx,
-                    reservation,
-                    spill_readers,
-                    Arc::clone(&state.abort_helper),
-                    shared_coalescer,
-                )
-            };
-
-            trace!(
-                "Before returning stream in {name}::execute for partition: {partition}"
-            );
-
-            if preserve_order {
-                // Store streams from all the input partitions:
-                // Each input partition gets its own spill reader to maintain proper FIFO ordering
-                //
-                // Pass None for metrics here — these intermediate streams feed into
-                // StreamingMerge which is the actual output. Only the merge's
-                // BaselineMetrics should contribute to the operator's reported
-                // output_rows. Without this, every row would be counted twice
-                // (once by PerPartitionStream, once by StreamingMerge).
-                let input_streams = rx
-                    .into_iter()
-                    .zip(spill_readers)
-                    .map(|(receiver, spill_stream)| {
-                        // In preserve_order mode, each receiver corresponds to exactly one input partition
-                        Box::pin(PerPartitionStream::new(
-                            Arc::clone(&schema_captured),
-                            receiver,
-                            Arc::clone(&abort_helper),
-                            Arc::clone(&reservation),
-                            spill_stream,
-                            1, // Each receiver handles one input partition
-                            None,
-                        )) as SendableRecordBatchStream
-                    })
-                    .collect::<Vec<_>>();
-                // Note that receiver size (`rx.len()`) and `num_input_partitions` are same.
-
-                // Merge streams (while preserving ordering) coming from
-                // input partitions to this partition:
-                let fetch = None;
-                let merge_reservation =
-                    MemoryConsumer::new(format!("{name}[Merge {partition}]"))
-                        .register(context.memory_pool());
-                StreamingMergeBuilder::new()
-                    .with_streams(input_streams)
-                    .with_schema(schema_captured)
-                    .with_expressions(&sort_exprs.unwrap())
-                    .with_metrics(BaselineMetrics::new(&metrics, partition))
-                    .with_batch_size(context.session_config().batch_size())
-                    .with_fetch(fetch)
-                    .with_reservation(merge_reservation)
-                    .with_spill_manager(spill_manager)
-                    .build()
-            } else {
-                // Non-preserve-order case: single input stream, so use the first spill reader
-                let spill_stream = spill_readers
-                    .into_iter()
-                    .next()
-                    .expect("at least one spill reader should exist");
-
-                let mut stream = PerPartitionStream::new(
-                    schema_captured,
-                    rx.into_iter()
-                        .next()
-                        .expect("at least one receiver should exist"),
-                    abort_helper,
-                    reservation,
-                    spill_stream,
-                    num_input_partitions,
-                    Some(BaselineMetrics::new(&metrics, partition)),
-                );
-                stream.coalescer = coalescer;
-                Ok(Box::pin(stream) as SendableRecordBatchStream)
-            }
-        })
-        .try_flatten();
-        let stream = RecordBatchStreamAdapter::new(schema, stream);
-        Ok(Box::pin(stream))
+        self.execute_for_groups(partition, context, GroupRoute::Ordinary)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -2419,7 +2496,7 @@ impl RepartitionExec {
     async fn pull_from_input(
         mut stream: SendableRecordBatchStream,
         mut output_channels: HashMap<usize, OutputChannel>,
-        partitioning: Partitioning,
+        (partitioning, route): (Partitioning, GroupRoute),
         range_router: Option<Arc<RangeRouter>>,
         metrics: RepartitionMetrics,
         input_partition: usize,
@@ -2502,7 +2579,7 @@ impl RepartitionExec {
                 continue;
             }
 
-            for res in partitioner.partition_iter(batch)? {
+            for res in partitioner.partition_with_route(batch, route)? {
                 routed.push(res?);
             }
             let split = routed.partition_point(|(partition, _)| *partition < first);

@@ -144,7 +144,7 @@ pub(crate) struct PartialHashAggregateStream {
     /// Execution metrics shared with the aggregate plan node.
     baseline_metrics: BaselineMetrics,
 
-    /// Tracks partial aggregation row reduction, matching `GroupedHashAggregateStream`.
+    /// Emitted partial rows per input row, including direct state conversion.
     reduction_factor: metrics::RatioMetrics,
 
     /// Number of times accumulated states were emitted due to memory pressure.
@@ -152,6 +152,9 @@ pub(crate) struct PartialHashAggregateStream {
 
     /// Input rows that took the group of the row before them without a lookup.
     collapsed_rows: metrics::Count,
+
+    /// Number of times skipped input returned to the native reduction probe.
+    probe_resumes: metrics::Count,
 
     /// Optional thresholds for emitting partial states before memory pressure.
     table_flush: Option<PartialTableFlush>,
@@ -228,10 +231,20 @@ impl PartialHashAggregateStream {
         context: &Arc<TaskContext>,
         partition: usize,
     ) -> Result<Self> {
+        Self::new_with_schema(agg, context, partition, None)
+    }
+
+    pub(super) fn new_with_schema(
+        agg: &AggregateExec,
+        context: &Arc<TaskContext>,
+        partition: usize,
+        exchange_schema: Option<SchemaRef>,
+    ) -> Result<Self> {
         debug_assert_eq!(agg.mode, super::AggregateMode::Partial);
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
-        let schema = Arc::clone(&agg.schema);
+        let carry = exchange_schema.is_some();
+        let schema = exchange_schema.unwrap_or_else(|| Arc::clone(&agg.schema));
         let input = agg.input.execute(partition, Arc::clone(context))?;
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
@@ -287,6 +300,9 @@ impl PartialHashAggregateStream {
             Arc::clone(&schema),
             batch_size,
         )?;
+        if carry {
+            hash_table.produce_hashes(flush_batch)?;
+        }
         if let Some(flush) = &table_flush
             && flush.reserve_capacity > 0
         {
@@ -334,6 +350,8 @@ impl PartialHashAggregateStream {
             reduction_factor,
             early_emit_count,
             collapsed_rows,
+            probe_resumes: MetricBuilder::new(&agg.metrics)
+                .counter("partial_probe_resumes", partition),
             table_flush,
             skip_aggregation_probe,
             group_values_soft_limit,
@@ -376,11 +394,18 @@ impl PartialHashAggregateStream {
                         let _timer = elapsed_compute.timer();
                         skip_table.convert_batch_to_state(&batch)?
                     };
+                    // Report every exchanged state, but keep direct conversions
+                    // out of the probe's estimate of actual table reduction.
+                    self.reduction_factor.add_total(batch.num_rows());
+                    self.reduction_factor.add_part(states.num_rows());
                     if let Some(probe) = self.skip_aggregation_probe.as_mut() {
                         probe.record_skipped(&batch);
                         // Aggregate the next batches into the table, emptied
                         // when skipping began, to measure the reduction again.
-                        skipping = !probe.should_resume();
+                        if probe.should_resume() {
+                            self.probe_resumes.add(1);
+                            skipping = false;
+                        }
                     }
                     emitter
                         .emit(states.record_output(&self.baseline_metrics))
@@ -661,8 +686,16 @@ impl FinalHashAggregateStream {
         ));
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
-        let input = agg.input.execute(partition, Arc::clone(context))?;
-        Self::new_with_input(agg, context, partition, input)
+        let (input, hashes) = agg.group_input(partition, context)?;
+        let mut stream = Self::new_with_input(agg, context, partition, input)?;
+        if let Some(counter) = hashes {
+            let table = stream.hash_table.as_mut().ok_or_else(|| {
+                internal_datafusion_err!("Missing initial aggregate table")
+            })?;
+            table.read_hashes(counter);
+            stream.bucketing = None;
+        }
+        Ok(stream)
     }
 
     /// Builds the stream over `input` instead of executing the plan's input.
@@ -673,7 +706,8 @@ impl FinalHashAggregateStream {
         input: SendableRecordBatchStream,
     ) -> Result<Self> {
         let schema = Arc::clone(&agg.schema);
-        let input_schema = input.schema();
+        // Spill runs contain aggregate state only, never local routing hashes.
+        let input_schema = agg.input.schema();
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
