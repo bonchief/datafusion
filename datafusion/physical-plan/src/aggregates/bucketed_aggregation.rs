@@ -335,7 +335,7 @@ impl BucketedAggregation {
                 }
 
                 hash_table.start_output()?;
-                while let Some(batch) = hash_table.next_output_batch()? {
+                while let Some(batch) = hash_table.next_output_batch(None)? {
                     output
                         .reservation
                         .try_resize(waiting_bytes + hash_table.memory_size())?;

@@ -36,7 +36,7 @@ use crate::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy, aggregate_expressions,
     evaluate_group_by, group_id_array, max_duplicate_ordinal,
 };
-use crate::metrics;
+use crate::metrics::{self, BaselineMetrics};
 
 use super::AggregateTableMetrics;
 
@@ -332,10 +332,18 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
     ///
     /// This is a temporary solution until blocked state management is implemented:
     /// Issue: <https://github.com/apache/datafusion/issues/7065>
+    ///
+    /// Output is materialized once and then handed out in `batch_size` slices
+    /// that share the materialized buffers. `baseline_metrics` therefore has
+    /// rows and bytes recorded once, when the batch is materialized, and its
+    /// batch count bumped once per returned slice. Callers must not record
+    /// the returned batches again. Bucketed output passes None because its
+    /// coalescer owns the final output batches and their metrics.
     pub(super) fn next_output_batch_inner(
         &mut self,
         materialize_accumulator_fn: MaterializeAccumulatorFn,
         accumulator_phase: AccumulatorPhase,
+        baseline_metrics: Option<&BaselineMetrics>,
     ) -> Result<Option<RecordBatch>> {
         let output_schema = Arc::clone(&self.output_schema);
         let batch_size = self.batch_size;
@@ -372,6 +380,9 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                         state.batch_group_indices.clear();
                         self.recycled_buffer = Some(state);
                     }
+                    if let Some(metrics) = baseline_metrics {
+                        metrics.record_output_bytes(&batch);
+                    }
                     MaterializedAggregateOutput::new(batch)
                 }
                 AggregateHashTableState::OutputtingMaterialized(output) => output,
@@ -384,6 +395,9 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             };
 
         let batch = output.next_batch(batch_size)?;
+        if let (Some(_), Some(metrics)) = (&batch, baseline_metrics) {
+            metrics.record_output_batch();
+        }
         if output.is_exhausted() {
             self.state = AggregateHashTableState::Done;
         } else {
