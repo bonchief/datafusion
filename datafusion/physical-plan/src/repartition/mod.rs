@@ -20,7 +20,6 @@ use super::{
 };
 use crate::coalesce::LimitedBatchCoalescer;
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
-use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::projection::{ProjectionExec, all_columns, make_with_child, update_expr};
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
@@ -34,12 +33,11 @@ use crate::{
 };
 
 use arrow::array::{
-    Array, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
+    AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
 };
 use arrow::compute::take_arrays;
 use arrow::datatypes::{
-    BinaryViewType, ByteViewType, DataType, Field, Schema, SchemaRef, StringViewType,
-    UInt32Type, UInt64Type,
+    BinaryViewType, ByteViewType, DataType, Schema, SchemaRef, StringViewType, UInt32Type,
 };
 use arrow_schema::SortOptions;
 use datafusion_common::ScalarValue;
@@ -87,7 +85,11 @@ use tokio::sync::Notify;
 pub struct FlushOnDemand;
 
 mod distributor_channels;
+mod groups;
 mod range;
+
+pub use groups::{GroupExchange, GroupHashLayout};
+pub(crate) use groups::{GroupRoute, routing_hashes};
 
 use range::RangeRouter;
 use std::hash::{Hash, Hasher};
@@ -465,38 +467,6 @@ struct PartitionChannels {
     spill_readers: Vec<SendableRecordBatchStream>,
 }
 
-/// Only a cooperating local aggregate may request a private routing column.
-/// The public plan schema and ordinary exchange protocol stay unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GroupRoute {
-    Ordinary,
-    /// The partial table provides one hash per emitted group.
-    Partial,
-    /// Retain the exchange's own hashes for single-stage aggregation.
-    Raw,
-}
-
-impl GroupRoute {
-    fn schema(self, schema: SchemaRef) -> SchemaRef {
-        if self == Self::Ordinary {
-            return schema;
-        }
-        let mut fields = schema.fields().to_vec();
-        fields.push(Arc::new(Field::new("__routing_hash", DataType::UInt64, false)));
-        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-    }
-}
-
-pub(crate) fn routing_hashes(batch: &RecordBatch) -> Result<&[u64]> {
-    let hashes = batch
-        .columns()
-        .last()
-        .and_then(|array| array.as_primitive_opt::<UInt64Type>())
-        .filter(|array| array.null_count() == 0)
-        .ok_or_else(|| internal_datafusion_err!("Missing local group routing hashes"))?;
-    Ok(hashes.values())
-}
-
 struct ConsumingInputStreamsState {
     route: GroupRoute,
     /// Channels for sending batches from input partitions to output partitions.
@@ -577,14 +547,7 @@ impl RepartitionExecState {
             let metrics = RepartitionMetrics::new(i, output_partitions, metrics);
 
             let timer = metrics.fetch_time.timer();
-            let stream = if route == GroupRoute::Partial {
-                let partial = input
-                    .downcast_ref::<crate::aggregates::AggregateExec>()
-                    .ok_or_else(|| internal_datafusion_err!("Missing partial aggregate"))?;
-                partial.partial_with_hash(i, ctx, route.schema(input.schema()))?
-            } else {
-                input.execute(i, Arc::clone(ctx))?
-            };
+            let stream = route.input(input, i, ctx)?;
             timer.done();
 
             streams_and_metrics.push((stream, metrics));
@@ -1434,30 +1397,13 @@ impl BatchPartitioner {
                         v.clear();
                     }
 
-                    let batch = if route == GroupRoute::Partial {
-                        let hashes = routing_hashes(&batch)?;
-                        partition_reducer.partition_indices(hashes, indices);
-                        batch
-                    } else {
-                        let arrays =
-                            evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
-                        hash_buffer.clear();
-                        hash_buffer.resize(batch.num_rows(), 0);
-                        create_hashes(
-                            &arrays,
-                            REPARTITION_RANDOM_STATE.random_state(),
-                            hash_buffer,
-                        )?;
-                        partition_reducer.partition_indices(hash_buffer, indices);
-                        if route == GroupRoute::Raw {
-                            let mut columns = batch.columns().to_vec();
-                            let hashes = UInt64Array::from(std::mem::take(hash_buffer));
-                            columns.push(Arc::new(hashes));
-                            RecordBatch::try_new(route.schema(batch.schema()), columns)?
-                        } else {
-                            batch
-                        }
-                    };
+                    let batch = route.partition(
+                        batch,
+                        exprs,
+                        hash_buffer,
+                        *partition_reducer,
+                        indices,
+                    )?;
 
                     // Finished building index-arrays for output partitions
                     timer.done();

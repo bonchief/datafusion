@@ -685,7 +685,6 @@ pub fn scatter_dictionary_hashes<K: ArrowDictionaryKeyType>(
 ///
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
-#[cfg(not(feature = "force_hash_collisions"))]
 pub fn hash_column(
     array: &dyn Array,
     random_state: &impl HashState,

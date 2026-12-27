@@ -134,6 +134,13 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         None
     }
 
+    /// A cooperating distributed hash exchange. Wrappers must opt in explicitly
+    /// because the private stream has one extra column and its own lifecycle.
+    #[doc(hidden)]
+    fn group_exchange(&self) -> Option<&dyn crate::repartition::GroupExchange> {
+        None
+    }
+
     /// Get the schema for this execution plan
     fn schema(&self) -> SchemaRef {
         Arc::clone(self.properties().schema())

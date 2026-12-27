@@ -706,7 +706,7 @@ impl FinalHashAggregateStream {
         input: SendableRecordBatchStream,
     ) -> Result<Self> {
         let schema = Arc::clone(&agg.schema);
-        // Spill runs contain aggregate state only, never local routing hashes.
+        // Spill runs contain aggregate state only, never routing hashes.
         let input_schema = agg.input.schema();
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);

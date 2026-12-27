@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Reuse local exchange hashes only when all key expressions agree by position.
+//! Reuse exchange hashes only when all key expressions agree by position.
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use super::hash_stream::PartialHashAggregateStream;
 use super::{AggregateExec, AggregateKind, AggregateMode, GroupClusteringMode};
 use crate::metrics::{Count, MetricBuilder};
-use crate::repartition::{GroupRoute, RepartitionExec};
+use crate::repartition::{GroupHashLayout, GroupRoute, RepartitionExec};
 use crate::{ExecutionPlan, ExecutionPlanProperties, Partitioning, SendableRecordBatchStream};
 
 /// A column whose values are unchanged by this grouping expression. Only a
@@ -53,7 +53,7 @@ impl AggregateExec {
         Some(plan)
     }
 
-    fn plain_groups(&self) -> bool {
+    pub(crate) fn plain_groups(&self) -> bool {
         matches!(self.kind, AggregateKind::General { .. })
             && self.group_clustering_mode == GroupClusteringMode::None
             && self.dynamic_filter.is_none()
@@ -62,61 +62,112 @@ impl AggregateExec {
             && self.aggr_expr().iter().all(|a| a.order_bys().is_empty())
     }
 
-    fn group_route(&self) -> Option<(&RepartitionExec, GroupRoute)> {
-        // Calling a private stream constructor must never bypass a wrapper
-        // that delegates type inspection but still owns its own execution.
-        if self.input.downcast_delegate().is_some() {
-            return None;
-        }
-        let exchange = self.input.downcast_ref::<RepartitionExec>()?;
-        let Partitioning::Hash(exprs, partitions) = exchange.partitioning() else {
+    /// Return the matching partial and fanout when a planner may reconsider
+    /// a bounded, ordinary two-stage exchange. Never bypass execution wrappers.
+    pub fn partial_exchange(&self) -> Option<(&Self, usize)> {
+        let exchange = self.unordered_exchange()?;
+        let Partitioning::Hash(_, partitions) = exchange.partitioning() else {
             return None;
         };
-        let groups = self.group_by().expr();
+        let partial = exchange.input().downcast_ref::<Self>()?;
         if *partitions < 2
-            || exchange.preserve_order()
-            || exchange.fetch().is_some()
-            || self.input.boundedness().is_unbounded()
-            || !self.plain_groups()
-            || groups.len() != exprs.len()
+            || self.mode != AggregateMode::FinalPartitioned
+            || !self.matches_partial(partial)
+            || self.aggr_expr() != partial.aggr_expr()
+            || !partial.plain_groups()
+            || partial.input.boundedness().is_unbounded()
+            || [self, partial].iter().any(|agg| {
+                agg.filter_expr().iter().any(Option::is_some)
+                    || !agg.dynamic_expressions_produced().is_empty()
+            })
         {
+            return None;
+        }
+        Some((partial, *partitions))
+    }
+
+    fn unordered_exchange(&self) -> Option<&RepartitionExec> {
+        let exchange = self.input.downcast_ref::<RepartitionExec>()?;
+        (self.input.downcast_delegate().is_none()
+            && exchange.input().downcast_delegate().is_none()
+            && !exchange.preserve_order()
+            && exchange.fetch().is_none()
+            && !self.input.boundedness().is_unbounded()
+            && self.plain_groups())
+        .then_some(exchange)
+    }
+
+    fn matches_keys(&self, partitioning: &Partitioning) -> bool {
+        let Partitioning::Hash(exprs, _) = partitioning else {
+            return false;
+        };
+        let groups = self.group_by().expr();
+        groups.len() == exprs.len()
+            && groups.iter().zip(exprs).enumerate().all(|(i, ((key, _), route))| {
+                let Some(column) = key.downcast_ref::<Column>() else {
+                    return false;
+                };
+                (self.mode == AggregateMode::SinglePartitioned || column.index() == i)
+                    && route.downcast_ref::<Column>()
+                        .is_some_and(|other| other.index() == column.index())
+            })
+            && GroupHashLayout::try_new(self.input.schema(), partitioning).is_some()
+    }
+
+    fn group_route(&self) -> Option<(&RepartitionExec, GroupRoute)> {
+        let exchange = self.unordered_exchange()?;
+        if !self.matches_keys(exchange.partitioning()) {
             return None;
         }
         let route = match self.mode {
             AggregateMode::SinglePartitioned => GroupRoute::Raw,
             AggregateMode::FinalPartitioned => {
-                if exchange.input().downcast_delegate().is_some() {
-                    return None;
-                }
-                let partial = exchange.input().downcast_ref::<Self>()?;
-                if !partial.plain_groups() || !self.matches_partial(partial) {
-                    return None;
-                }
+                self.partial_exchange()?;
                 GroupRoute::Partial
             }
             _ => return None,
         };
-        let schema = exchange.schema();
-        let mut bytes = false;
-        for (position, ((key, _), partition)) in groups.iter().zip(exprs).enumerate() {
-            let index = key.downcast_ref::<Column>()?.index();
-            if index != partition.downcast_ref::<Column>()?.index()
-                || (route == GroupRoute::Partial && index != position)
+        Some((exchange, route))
+    }
+
+    fn grouped_stream(
+        &self,
+        partition: usize,
+        ctx: &Arc<TaskContext>,
+    ) -> Option<Result<SendableRecordBatchStream>> {
+        if !matches!(
+            self.mode,
+            AggregateMode::FinalPartitioned | AggregateMode::SinglePartitioned
+        ) || !ctx.session_config().options().execution.enable_migration_aggregate
+        {
+            return None;
+        }
+        // Direct shuffle. A two-phase shuffle advertises unknown distribution,
+        // so it can only enter through the local exchange below.
+        if let Some(remote) = self.input.group_exchange() {
+            if self.plain_groups()
+                && !self.input.boundedness().is_unbounded()
+                && self.input.output_partitioning() == remote.group_partitioning()
+                && self.matches_keys(remote.group_partitioning())
+            {
+                return Some(remote.execute_grouped(partition, Arc::clone(ctx)));
+            }
+            return None;
+        }
+        let exchange = self.unordered_exchange()?;
+        let route = if let Some(remote) = exchange.input().group_exchange() {
+            if exchange.partitioning() != remote.group_partitioning()
+                || !self.matches_keys(exchange.partitioning())
             {
                 return None;
             }
-            // Never use dictionary slots for equality or assume that a cast,
-            // collation or another expression preserves a partition hash.
-            match schema.fields().get(index)?.data_type() {
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                | DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-                    bytes = true;
-                }
-                data if data.is_integer() => {}
-                _ => return None,
-            }
-        }
-        bytes.then_some((exchange, route))
+            GroupRoute::Forward
+        } else if self.reuse_group_hash {
+            self.group_route()?.1
+        } else {
+            return None;
+        };
+        Some(exchange.execute_for_groups(partition, Arc::clone(ctx), route))
     }
 
     pub(super) fn group_input(
@@ -124,15 +175,10 @@ impl AggregateExec {
         partition: usize,
         context: &Arc<TaskContext>,
     ) -> Result<(SendableRecordBatchStream, Option<Count>)> {
-        if self.reuse_group_hash
-            && context.session_config().options().execution.enable_migration_aggregate
-            && let Some((exchange, route)) = self.group_route()
-        {
-            let input =
-                exchange.execute_for_groups(partition, Arc::clone(context), route)?;
+        if let Some(stream) = self.grouped_stream(partition, context) {
             let counter = MetricBuilder::new(&self.metrics)
                 .counter("reused_group_hash_rows", partition);
-            return Ok((input, Some(counter)));
+            return Ok((stream?, Some(counter)));
         }
         Ok((self.input.execute(partition, Arc::clone(context))?, None))
     }

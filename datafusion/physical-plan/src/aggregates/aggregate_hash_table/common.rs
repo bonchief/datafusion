@@ -143,7 +143,7 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
     pub(super) _mode: PhantomData<AggrMode>,
 }
 
-/// The extra column exists only inside a cooperating local exchange. It cannot
+/// The extra column exists only inside a cooperating exchange. It cannot
 /// be requested by input metadata. Only the producer retains one hash per group.
 pub(super) enum RowHashes {
     Ordinary,
@@ -336,7 +336,21 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         accumulator_phase: AccumulatorPhase,
         collapse: Option<&metrics::Count>,
     ) -> Result<()> {
-        let evaluated_batch = self.evaluate_batch(batch)?;
+        // Opaque aggregate arguments must see precisely the declared input,
+        // even on the single-stage path. Only the table consumes the hash.
+        let evaluated_batch = if matches!(self.hashes, RowHashes::Consume(_)) {
+            let width = self.input_schema.fields().len();
+            if batch.num_columns() != width + 1 {
+                return internal_err!("Expected one private routing column");
+            }
+            let payload = RecordBatch::try_new(
+                Arc::clone(&self.input_schema),
+                batch.columns()[..width].to_vec(),
+            )?;
+            self.evaluate_batch(&payload)?
+        } else {
+            self.evaluate_batch(batch)?
+        };
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
         let state = self.state.building_mut();
