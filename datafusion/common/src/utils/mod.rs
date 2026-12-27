@@ -12,13 +12,14 @@ pub mod proxy;
 pub mod string_utils;
 
 use crate::assert_or_internal_err;
+use crate::hash_utils::RandomState;
 use crate::error::{
     _exec_datafusion_err, _exec_err, _internal_datafusion_err, _plan_datafusion_err,
 };
 use crate::{Result, ScalarValue};
 use arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, OffsetSizeTrait,
-    cast::AsArray,
+    Array, ArrayRef, DictionaryArray, FixedSizeListArray, LargeListArray, ListArray,
+    OffsetSizeTrait, cast::AsArray,
 };
 use arrow::array::{
     ArrowPrimitiveType, BooleanArray, Datum, GenericListArray, Int32Array, Int64Array,
@@ -28,15 +29,16 @@ use arrow::array::{LargeListViewArray, ListViewArray};
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::kernels::length::length;
-use arrow::compute::{SortColumn, SortOptions, nullif, partition};
+use arrow::compute::{SortColumn, SortOptions, nullif, partition, take};
 use arrow::datatypes::{
-    ArrowNativeType, DataType, Field, Int32Type, Int64Type, Metadata, SchemaRef,
+    ArrowDictionaryKeyType, ArrowNativeType, DataType, Field, Int32Type, Int64Type,
+    Metadata, SchemaRef,
 };
 #[cfg(feature = "sql")]
 use sqlparser::{ast::Ident, dialect::GenericDialect, parser::Parser};
 use std::borrow::{Borrow, Cow};
 use std::cmp::{Ordering, min};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::iter::repeat_n;
 use std::num::NonZero;
 use std::ops::Range;
@@ -401,6 +403,54 @@ pub fn split_vec_min_alloc<T>(vec: &mut Vec<T>, n: usize) -> Vec<T> {
         let remaining = vec.split_off(n);
         std::mem::replace(vec, remaining)
     }
+}
+
+/// The most dictionary values per row that code processing every value of a
+/// dictionary should handle. Past this, it first reduces the dictionary to the
+/// values its rows reference. This is a bound, not a tuned break-even: too high
+/// only gives up an improvement, while too low can make cheap per-value work
+/// slower than processing every value.
+pub const MAX_DICTIONARY_VALUES_PER_ROW: usize = 64;
+
+/// Returns `None` when `array` has at most [`MAX_DICTIONARY_VALUES_PER_ROW`]
+/// values per row, and otherwise [`compact_dictionary`] of it.
+pub(crate) fn compact_oversized_dictionary<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+) -> Result<Option<DictionaryArray<K>>> {
+    if array.values().len() <= MAX_DICTIONARY_VALUES_PER_ROW * array.len() {
+        return Ok(None);
+    }
+    compact_dictionary(array).map(Some)
+}
+
+/// Returns a copy of `array` that holds each value its rows reference once.
+/// This costs O(rows), and work over its values never covers more than the
+/// values of `array`, however long they are or often they repeat.
+pub fn compact_dictionary<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+) -> Result<DictionaryArray<K>> {
+    let keys = array.keys();
+    let mut new_keys =
+        HashMap::with_capacity_and_hasher(keys.len(), RandomState::default());
+    let mut referenced = Vec::with_capacity(keys.len());
+    let remapped: ScalarBuffer<K::Native> = keys
+        .iter()
+        .map(|key| match key {
+            Some(key) => *new_keys.entry(key.as_usize()).or_insert_with(|| {
+                referenced.push(key);
+                // There are at most as many distinct keys as `K` can hold
+                K::Native::usize_as(referenced.len() - 1)
+            }),
+            None => K::Native::default(),
+        })
+        .collect();
+    let values = take(
+        array.values().as_ref(),
+        &PrimitiveArray::<K>::from_iter_values(referenced),
+        None,
+    )?;
+    let keys = PrimitiveArray::<K>::new(remapped, keys.nulls().cloned());
+    Ok(DictionaryArray::try_new(keys, values)?)
 }
 
 #[cfg(test)]
